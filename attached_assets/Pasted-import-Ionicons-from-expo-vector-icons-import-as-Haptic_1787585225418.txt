@@ -1,0 +1,1243 @@
+import { Ionicons } from '@expo/vector-icons';
+import * as Haptics from 'expo-haptics';
+import { LinearGradient } from 'expo-linear-gradient';
+import { router, useFocusEffect } from 'expo-router';
+import { useTranslation } from 'react-i18next';
+import AppHeader from '../../components/AppHeader';
+import { useAuth } from '../../src/hooks/useAuth';
+import { ThemeColors, useTheme } from '../../src/hooks/useTheme';
+
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+
+import {
+  Alert,
+  Animated,
+  Easing,
+  FlatList,
+  Modal,
+  Platform,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View, ViewStyle
+} from "react-native";
+
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
+import { deleteTemplate, getAccountId, getTemplates } from '../../src/api/client';
+
+// Brand colors used only for the agent registry below — not theme-dependent.
+const colors = ['#9333ea', '#7e22ce', '#4338ca'];
+
+// ─── Agent registry ───────────────────────────────────────────────────────────
+
+type IconName = React.ComponentProps<typeof Ionicons>['name'];
+
+const AGENTS: Record<
+  number,
+  {
+    name: string;
+    color: string;
+    gradient: [string, string];
+    icon: IconName;
+  }
+> = {
+  2: {
+    name: 'templates.agents.stockTracker',
+    color: colors[0],
+    gradient: [colors[1], colors[2]],
+    icon: 'trending-up-outline',
+  },
+
+  12: {
+    name: 'templates.agents.innovation',
+    color: colors[0],
+    gradient: [colors[0], colors[1]],
+    icon: 'analytics-outline',
+  },
+
+  19: {
+    name: 'templates.agents.explorePersonalizedContent',
+    color: colors[1],
+    gradient: [colors[0], colors[2]],
+    icon: 'sparkles-outline',
+  },
+
+  21: {
+    name: 'templates.agents.stockInvestment',
+    color: colors[2],
+    gradient: [colors[0], colors[1]],
+    icon: 'calendar-outline',
+  },
+
+  22: {
+    name: 'templates.agents.dailyAstro',
+    color: colors[0],
+    gradient: [colors[1], colors[2]],
+    icon: 'planet-outline',
+  },
+};
+
+const AGENT_FB = { name: 'templates.agents.fallback', color: '#6b7280', gradient: ['#374151', '#6b7280'] as [string,string], icon: 'cube-outline' as IconName };
+const agentMeta = (id: number) => AGENTS[id] ?? AGENT_FB;
+
+// ─── Mock data ────────────────────────────────────────────────────────────────
+
+interface StockInfo { id: number; country: string | null; template_id: number; stock_industry: string | null; interested_stocks: string }
+
+interface Template {
+  template_id: number; account_id: number; template_name: string; template_prompt: string;
+  scheduled_at: string | null; query_status: string | null;
+  schedule_start_date: string | null; schedule_end_date: string | null;
+  schedule_recurrence_type: string | null; schedule_days_of_week: string | null; schedule_time: string | null;
+  target_language: string | null; creation_date: string;
+  character: string | null; gender: string | null; dob: string | null;
+  current_astro_time: string | null; dob_location: string | null;
+  current_location_latitude: number | null; current_location_longitude: number | null;
+  current_location_address: string | null;
+  agents: number[];
+  user_stock_info: StockInfo[];
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+const fmtDate = (iso: string, locale = 'en-IN') =>
+  new Date(iso).toLocaleDateString(locale, { day: 'numeric', month: 'short', year: 'numeric' });
+
+// ─── Horizontal flow dot (animates along a connector line) ───────────────────
+
+const SEGMENT_W = 52; // px width of each connector line
+
+function HFlowDot({ color }: { color: string }) {
+  const prog = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    prog.setValue(0);
+    const run = () => {
+      prog.setValue(0);
+      Animated.timing(prog, {
+        toValue: 1,
+        duration: 1300,
+        easing: Easing.inOut(Easing.quad),
+        useNativeDriver: true,
+      }).start(({ finished }) => { if (finished) run(); });
+    };
+    run();
+    return () => prog.stopAnimation();
+  }, [color]);
+
+  const tx  = prog.interpolate({ inputRange: [0, 1], outputRange: [0, SEGMENT_W - 6] });
+  const opa = prog.interpolate({ inputRange: [0, 0.1, 0.88, 1], outputRange: [0, 1, 1, 0] });
+
+  return (
+    <Animated.View style={{
+      position: 'absolute',
+      left: 0, top: -2,
+      width: 6, height: 6, borderRadius: 3,
+      backgroundColor: color,
+      transform: [{ translateX: tx }],
+      opacity: opa,
+    }} />
+  );
+}
+
+const ALL_FILTER = -1;
+const ALL_NODE = { id: ALL_FILTER, name: 'templates.all', color: '#6366f1', gradient: ['#4338ca', '#6366f1'] as [string, string], icon: 'apps-outline' as IconName };
+
+interface PipelineLineProps {
+  agentIds: number[];
+  selectedId: number;
+  templateCounts: Record<number, number>;
+  totalCount: number;
+  onSelect: (id: number) => void;
+  theme: ThemeColors;
+}
+
+function AgentPipelineLine({ agentIds, selectedId, templateCounts, totalCount, onSelect, theme }: PipelineLineProps) {
+  const scrollRef = useRef<ScrollView>(null);
+  const { t } = useTranslation();
+  useFocusEffect(
+    useCallback(() => {
+      scrollRef.current?.scrollTo({ x: 0, animated: false });
+    }, [])
+  );
+  const nodes = [ALL_NODE, ...agentIds.map((id) => ({ ...agentMeta(id), id }))];
+  const selIdx = nodes.findIndex((n) => n.id === selectedId);
+  const selNode = nodes[selIdx] ?? ALL_NODE;
+
+  return (
+    <ScrollView
+    ref={scrollRef}
+    horizontal
+    showsHorizontalScrollIndicator={false}
+    style={{ width: '100%' }}
+    contentContainerStyle={{
+      flexGrow: 1,
+      justifyContent: 'flex-start',
+      alignItems: 'flex-start',
+      paddingLeft: 20,
+      paddingRight: 40,
+      paddingBottom: 20,
+      paddingTop: 4,
+    }}
+  >
+      {nodes.map((node, idx) => {
+        const isSelected = node.id === selectedId;
+        // This segment (the line AFTER this node) is coloured when idx < selIdx
+        const segColoured = idx < selIdx;
+        const count = node.id === ALL_FILTER ? totalCount : (templateCounts[node.id] ?? 0);
+
+        return (
+          <View key={node.id} style={{ flexDirection: 'row', alignItems: 'flex-start' }}>
+            {/* Node */}
+            <TouchableOpacity
+              onPress={() => { onSelect(node.id); Haptics.selectionAsync(); }}
+              activeOpacity={0.75}
+              style={{ alignItems: 'center', width: 64 }}
+            >
+              {/* Circle */}
+              {isSelected ? (
+                <LinearGradient
+                  colors={node.gradient}
+                  style={pl.nodeCircle}
+                  start={{ x: 0, y: 0 }}
+                  end={{ x: 1, y: 1 }}
+                >
+                  <Ionicons name={node.icon} size={14} color="#fff" />
+                </LinearGradient>
+              ) : (
+                <View style={[pl.nodeCircle, {
+                  backgroundColor: theme.surface,
+                  borderWidth: 1.5,
+                  borderColor: node.color + '50',
+                }]}>
+                  <Ionicons name={node.icon} size={14} color={node.color + '90'} />
+                </View>
+              )}
+
+              {/* Name */}
+              <Text
+                style={[pl.nodeLabel, {
+                  color: isSelected ? node.color : theme.textMuted,
+                  fontFamily: isSelected ? 'Inter_700Bold' : 'Inter_400Regular',
+                }]}
+                numberOfLines={1}
+              >
+                {t(node.name)}
+              </Text>
+
+              {/* Count badge */}
+              <View style={[pl.countBadge, {
+                backgroundColor: isSelected ? node.color + '22' : theme.surface,
+                borderColor: isSelected ? node.color + '55' : theme.border,
+              }]}>
+                <Text style={[pl.countText, { color: isSelected ? node.color : theme.textMuted }]}>
+                  {count}
+                </Text>
+              </View>
+            </TouchableOpacity>
+
+            {/* Connector line (after this node, before next) */}
+            {idx < nodes.length - 1 && (
+              <View style={{ paddingTop: 16, marginHorizontal: 0 }}>
+                <View style={[pl.line, {
+                  backgroundColor: segColoured ? (selNode.color + '30') : (theme.textMuted + '28'),
+                }]}>
+                  {/* Flowing dot — only on coloured segments */}
+                  {segColoured && <HFlowDot color={selNode.color} />}
+                  {/* Centre label dot */}
+                  <View style={[pl.lineDot, { backgroundColor: segColoured ? selNode.color : (theme.textMuted + '55') }]} />
+                </View>
+              </View>
+            )}
+          </View>
+        );
+      })}
+    </ScrollView>
+  );
+}
+
+// ─── View detail bottom sheet ─────────────────────────────────────────────────
+
+function ViewSheet({ item, onClose, theme }: { item: Template | null; onClose: () => void; theme: ThemeColors }) {
+  const { t, i18n } = useTranslation();
+  if (!item) return null;
+  const primary = agentMeta(item.agents?.[0]);
+  const isScheduled = item.query_status === 'S';
+
+  const infoRows: { icon: IconName; label: string; value: string }[] = [
+    { icon: 'language-outline',  label: t('templates.details.language'), value: item.target_language ?? '—' },
+    { icon: 'flash-outline',     label: t('templates.details.execution'), value: isScheduled ? t('templates.details.scheduled') : t('templates.details.runNow') },
+    { icon: 'calendar-outline',  label: t('templates.details.created'), value: fmtDate(item.creation_date, i18n.language === 'hi' ? 'hi-IN' : 'en-IN') },
+    ...(item.character            ? [{ icon: 'person-outline' as IconName, label: t('templates.details.character'), value: item.character }] : []),
+    ...(item.gender               ? [{ icon: 'male-female-outline' as IconName, label: t('templates.details.gender'), value: item.gender }] : []),
+    ...(item.dob                  ? [{ icon: 'gift-outline' as IconName, label: t('templates.details.dob'), value: item.dob }] : []),
+    ...(item.current_astro_time   ? [{ icon: 'time-outline' as IconName, label: t('templates.details.astroTime'), value: item.current_astro_time }] : []),
+    ...(item.dob_location         ? [{ icon: 'location-outline' as IconName, label: t('templates.details.dobCity'), value: item.dob_location }] : []),
+    ...(item.current_location_address ? [{ icon: 'navigate-outline' as IconName, label: t('templates.details.location'), value: item.current_location_address }] : []),
+  ];
+
+  return (
+    <Modal visible transparent animationType="slide" onRequestClose={onClose}>
+      <View style={[bs.overlay]}>
+        <TouchableOpacity style={StyleSheet.absoluteFill} onPress={onClose} />
+        <View style={[bs.sheet, { backgroundColor: theme.sheetBg, borderColor: theme.borderHi }]}>
+          <View style={[bs.handle, { backgroundColor: theme.border }]} />
+
+          <View style={bs.sheetHead}>
+            <LinearGradient colors={primary.gradient} style={bs.sheetHeadIcon}>
+              <Ionicons name={primary.icon} size={17} color="#fff" />
+            </LinearGradient>
+            <View style={{ flex: 1 }}>
+              <Text style={[bs.sheetHeadSub, { color: theme.textMuted }]}>{t('templates.details.title')}</Text>
+              <Text style={[bs.sheetHeadTitle, { color: theme.text }]} numberOfLines={1}>{item.template_name}</Text>
+            </View>
+            <TouchableOpacity onPress={onClose} style={[bs.closeBtn, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+              <Ionicons name="close" size={17} color={theme.textMuted} />
+            </TouchableOpacity>
+          </View>
+
+          <View style={[bs.sep, { backgroundColor: theme.border }]} />
+
+          <ScrollView style={{ paddingHorizontal: 20, paddingTop: 14 }} showsVerticalScrollIndicator={false}>
+            {/* Agent pills */}
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 18 }}>
+              {item.agents.map((id) => {
+                const a = agentMeta(id);
+                return (
+                  <LinearGradient key={id} colors={a.gradient} style={bs.agentPill} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }}>
+                    <Ionicons name={a.icon} size={12} color="#fff" />
+                    <Text style={bs.agentPillText}>{t(a.name)}</Text>
+                  </LinearGradient>
+                );
+              })}
+            </View>
+
+            {/* Info rows */}
+            {infoRows.map((r) => (
+              <View key={r.label} style={[bs.infoRow, { borderBottomColor: theme.border }]}>
+                <View style={[bs.infoIcon, { backgroundColor: primary.color + '1a' }]}>
+                  <Ionicons name={r.icon} size={13} color={primary.color} />
+                </View>
+                <Text style={[bs.infoLabel, { color: theme.textMuted }]}>{r.label}</Text>
+                <Text style={[bs.infoValue, { color: theme.text }]} numberOfLines={2}>{r.value}</Text>
+              </View>
+            ))}
+
+            {/* Prompt */}
+            {!!item.template_prompt && (
+              <View style={[bs.box, { backgroundColor: theme.surface, borderColor: theme.border, borderLeftColor: primary.color }]}>
+                <View style={bs.boxHead}>
+                  <Ionicons name="code-slash-outline" size={12} color={primary.color} />
+                  <Text style={[bs.boxTitle, { color: primary.color }]}>{t('templates.details.stock')}</Text>
+                </View>
+                <Text style={[bs.boxText, { color: theme.textSub }]}>{item.template_prompt}</Text>
+              </View>
+            )}
+
+            {/* Stock info */}
+            {item.user_stock_info?.[0] && (
+              <View style={[bs.box, { backgroundColor: theme.surface, borderColor: theme.border, borderLeftColor: theme.green }]}>
+                <View style={bs.boxHead}>
+                  <Ionicons name="trending-up-outline" size={12} color={theme.green} />
+                  <Text style={[bs.boxTitle, { color: theme.green }]}>{t('templates.details.watchlist')}</Text>
+                </View>
+                <Text style={[bs.boxText, { color: theme.textSub }]}>
+                  {item.user_stock_info[0].interested_stocks?.replace(/[{}]/g, '') ?? '—'}
+                </Text>
+              </View>
+            )}
+
+            <View style={{ height: 44 }} />
+          </ScrollView>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+// ─── Edit bottom sheet ────────────────────────────────────────────────────────
+
+function EditSheet({ item, onClose, onSaved, theme }: { item: Template | null; onClose: () => void; onSaved: () => void; theme: ThemeColors }) {
+  const { t } = useTranslation();
+  const [name,   setName]   = useState('');
+  const [prompt, setPrompt] = useState('');
+  useEffect(() => { if (item) { setName(item.template_name); setPrompt(item.template_prompt); } }, [item]);
+  if (!item) return null;
+
+  return (
+    <Modal visible transparent animationType="slide" onRequestClose={onClose}>
+      <View style={bs.overlay}>
+        <TouchableOpacity style={StyleSheet.absoluteFill} onPress={onClose} />
+        <View style={[bs.sheet, { backgroundColor: theme.sheetBg, borderColor: theme.borderHi }]}>
+          <View style={[bs.handle, { backgroundColor: theme.border }]} />
+
+          <View style={bs.sheetHead}>
+            <LinearGradient colors={['#b45309', '#fbbf24']} style={bs.sheetHeadIcon}>
+              <Ionicons name="pencil" size={17} color="#fff" />
+            </LinearGradient>
+            <View style={{ flex: 1 }}>
+              <Text style={[bs.sheetHeadSub, { color: theme.textMuted }]}>{t('templates.edit.editing')}</Text>
+              <Text style={[bs.sheetHeadTitle, { color: theme.text }]}>{t('templates.edit.updateTemplate')}</Text>
+            </View>
+            <TouchableOpacity onPress={onClose} style={[bs.closeBtn, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+              <Ionicons name="close" size={17} color={theme.textMuted} />
+            </TouchableOpacity>
+          </View>
+
+          <View style={[bs.sep, { backgroundColor: theme.border }]} />
+
+          <ScrollView style={{ paddingHorizontal: 20, paddingTop: 16 }} keyboardShouldPersistTaps="handled">
+            <Text style={[bs.inputLabel, { color: theme.textSub }]}>{t('templates.edit.templateName')}</Text>
+            <TextInput
+              style={[bs.input, { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text }]}
+              value={name}
+              onChangeText={setName}
+              placeholder={t('templates.edit.templateNamePlaceholder')}
+              placeholderTextColor={theme.textMuted}
+            />
+            <Text style={[bs.inputLabel, { color: theme.textSub }]}>{t('templates.edit.prompt')}</Text>
+            <TextInput
+              style={[bs.input, { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text, minHeight: 100, textAlignVertical: 'top' }]}
+              value={prompt}
+              onChangeText={setPrompt}
+              placeholder={t('templates.edit.promptPlaceholder')}
+              placeholderTextColor={theme.textMuted}
+              multiline
+            />
+            <TouchableOpacity onPress={onSaved} activeOpacity={0.85} style={{ borderRadius: 16, overflow: 'hidden', marginTop: 20 }}>
+              <LinearGradient colors={['#4338ca', '#7c3aed']} style={bs.saveBtn}>
+                <Ionicons name="checkmark-circle" size={18} color="#fff" />
+                <Text style={bs.saveBtnText}>{t('templates.edit.saveChanges')}</Text>
+              </LinearGradient>
+            </TouchableOpacity>
+            <View style={{ height: 50 }} />
+          </ScrollView>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+// ─── Template card ────────────────────────────────────────────────────────────
+
+interface CardProps {
+  item: Template;
+  index: number;
+  onView: (t: Template) => void;
+  onEdit: (t: Template) => void;
+  onDelete: (t: Template) => void;
+  onRun: (t: Template) => void;
+  theme: ThemeColors;
+}
+
+function TemplateCard({ item, index, onView, onEdit, onDelete, onRun, theme }: CardProps) {
+  const { t, i18n } = useTranslation();
+  const ty = useRef(new Animated.Value(28)).current;
+  const op = useRef(new Animated.Value(0)).current;
+  const sc = useRef(new Animated.Value(0.97)).current;
+  const press = useRef(new Animated.Value(0)).current;
+  const scale = press.interpolate({
+    inputRange: [0, 1],
+    outputRange: [1, 0.985],
+});
+
+const translateY = press.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0, -2],
+});
+
+const pressIn = () =>
+    Animated.spring(press, {
+        toValue: 1,
+        useNativeDriver: true,
+        speed: 30,
+        bounciness: 0,
+    }).start();
+
+const pressOut = () =>
+    Animated.spring(press, {
+        toValue: 0,
+        useNativeDriver: true,
+        speed: 30,
+        bounciness: 0,
+    }).start();
+
+  const getAvatarText = (name = ''): string => {
+    const words = name.trim().split(/\s+/).filter(Boolean);
+
+    if (words.length >= 2) {
+      return (words[0][0] + words[1][0]).toUpperCase();
+    }
+
+    if (words.length === 1) {
+      return words[0].slice(0, 2).toUpperCase();
+    }
+
+    return 'AI';
+  };
+
+  const withAlpha = (hex: string, alpha: number) => {
+  const a = Math.round(alpha * 255)
+      .toString(16)
+      .padStart(2, '0');
+
+    return `${hex}${a}`;
+  };
+
+  const avatarLetter = item.template_name?.trim()?.charAt(0)?.toUpperCase() || 'T';
+
+  const avatarBg = withAlpha(theme.primary, 0.12);
+
+  
+
+  useEffect(() => {
+    Animated.parallel([
+      Animated.timing(op, { toValue: 1, duration: 360, delay: index * 65, useNativeDriver: true }),
+      Animated.timing(ty, { toValue: 0, duration: 400, delay: index * 65, easing: Easing.out(Easing.back(1.05)), useNativeDriver: true }),
+      Animated.timing(sc, { toValue: 1, duration: 400, delay: index * 65, easing: Easing.out(Easing.back(1.05)), useNativeDriver: true }),
+    ]).start();
+  }, []);
+
+  const handlePress = () => {
+    Haptics.selectionAsync();
+    onView(item);
+  };
+
+  return (
+    <Animated.View style={{ opacity: op, transform: [{ translateY: ty }, { scale: Animated.multiply(sc, scale) },
+            { translateY },] }}>
+      <TouchableOpacity
+        activeOpacity={1}
+        onPress={handlePress}
+        onPressIn={pressIn}
+        onPressOut={pressOut}
+        style={[
+          card.wrap,
+          {
+            backgroundColor: theme.surface,
+            borderColor: theme.border,
+          },
+          Platform.select<ViewStyle>({
+            ios: theme.shadow,
+            android: {
+              elevation: 7,
+            },
+          }),
+        ]}
+      >
+        {/* Left accent strip — gradient matching primary agent */}
+<View
+    style={[
+        card.strip,
+        {
+            backgroundColor: theme.primary,
+        },
+    ]}
+/>
+
+        <View style={card.body}>
+          {/* ── Top row ── */}
+          <View style={card.topRow}>
+
+<View
+    style={[
+        card.avatar,
+        {
+            backgroundColor: avatarBg,
+        },
+    ]}
+>
+    <Text
+        style={[
+            card.avatarLetter,
+            {
+                color: theme.primary,
+            },
+        ]}
+    >
+        {avatarLetter}
+    </Text>
+</View>
+            <View style={{ flex: 1 }}>
+              <Text style={[card.name, { color: theme.text }]} numberOfLines={1}>{item.template_name}</Text>
+              <View style={card.metaRow}>
+                {item.target_language && (
+                  <>
+                    <Ionicons name="language-outline" size={10} color={theme.textMuted} />
+                    <Text style={[card.metaText, { color: theme.textMuted }]}>{item.target_language}</Text>
+                    <Text style={[card.dot, { color: theme.textMuted }]}>·</Text>
+                  </>
+                )}
+                <Ionicons name="calendar-outline" size={10} color={theme.textMuted} />
+                <Text style={[card.metaText, { color: theme.textMuted }]}>{fmtDate(item.creation_date, i18n.language === 'hi' ? 'hi-IN' : 'en-IN')}</Text>
+              </View>
+            </View>
+          </View>
+
+          {/* ── Prompt preview ── */}
+          {!!item.template_prompt && (
+            <View style={[card.promptBox, { backgroundColor: theme.surfaceHi, borderColor: theme.border }]}>
+              <Ionicons name="code-slash-outline" size={11} color={theme.textMuted} />
+              <Text style={[card.promptText, { color: theme.textMuted }]} numberOfLines={1}>{item.template_prompt}</Text>
+            </View>
+          )}
+
+          {/* ── Agent + stock chips ── */}
+          <View style={card.chipRow}>
+            {item.agents.map((id) => {
+              const a = agentMeta(id);
+              return (
+                <View key={id} style={[card.chip, { backgroundColor: a.color + '15', borderColor: a.color + '35' }]}>
+                  <Ionicons name={a.icon} size={10} color={a.color} />
+                  <Text style={[card.chipText, { color: a.color }]}>{t(a.name)}</Text>
+                </View>
+              );
+            })}
+            {item.user_stock_info?.[0] && (
+              <View style={[card.chip, { backgroundColor: theme.green + '15', borderColor: theme.green + '35' }]}>
+                <Ionicons name="trending-up-outline" size={10} color={theme.green} />
+                <Text style={[card.chipText, { color: theme.green }]}>
+                  {item.user_stock_info[0].interested_stocks?.replace(/[{}]/g, '') ?? t('templates.stock')}
+                </Text>
+              </View>
+            )}
+          </View>
+
+          {/* ── Action bar ── */}
+          <View style={[card.actions, { borderTopColor: theme.border }]}>
+            {/* View — dimmed hint since full card is already tappable */}
+
+            <TouchableOpacity style={card.actionBtn} onPress={() => { Haptics.selectionAsync(); onEdit(item); }}>
+              <Ionicons name="pencil-outline" size={14} color={theme.amber} />
+              <Text style={[card.actionLabel, { color: theme.amber }]}>{t('templates.actions.edit')}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={card.actionBtn} onPress={() => { Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning); onDelete(item); }}>
+              <Ionicons name="trash-outline" size={14} color={theme.red} />
+              <Text style={[card.actionLabel, { color: theme.red }]}>{t('templates.actions.delete')}</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </TouchableOpacity>
+    </Animated.View>
+  );
+}
+
+// ─── Agent section header ─────────────────────────────────────────────────────
+
+function AgentSectionHeader({ agentId, count, theme }: { agentId: number; count: number; theme: ThemeColors }) {
+   const { t } = useTranslation();
+  const a = agentMeta(agentId);
+  const withAlpha = (hex: string, alpha: number) => {
+  const a = Math.round(alpha * 255)
+    .toString(16)
+    .padStart(2, '0');
+
+  return `${hex}${a}`;
+};
+
+return (
+  <View style={sh.wrap}>
+    {/* Left line */}
+    <View
+      style={[
+        sh.line,
+        {
+          backgroundColor: withAlpha(theme.primary, 0.35),
+        },
+      ]}
+    />
+
+    {/* Pill */}
+    <View
+      style={[
+        sh.pill,
+        {
+          backgroundColor: withAlpha(theme.primary, 0.12),
+          borderWidth: 1,
+          borderColor: withAlpha(theme.primary, 0.25),
+        },
+      ]}
+    >
+      <Ionicons
+        name={a.icon}
+        size={12}
+        color={theme.primary}
+      />
+
+      <Text
+        style={[
+          sh.pillText,
+          {
+            color: theme.primary,
+          },
+        ]}
+      >
+        {t(a.name)}
+      </Text>
+
+      <View
+        style={[
+          sh.countBadge,
+          {
+            backgroundColor: theme.primary,
+          },
+        ]}
+      >
+        <Text style={sh.countText}>{count}</Text>
+      </View>
+    </View>
+
+    {/* Right line */}
+    <View
+      style={[
+        sh.line,
+        {
+          backgroundColor: withAlpha(theme.primary, 0.35),
+        },
+      ]}
+    />
+  </View>
+);
+}
+
+// ─── Empty state ──────────────────────────────────────────────────────────────
+
+function EmptyState({ theme }: { theme: ThemeColors }) {
+  const { t } = useTranslation();
+  const op = useRef(new Animated.Value(0)).current;
+  useEffect(() => { Animated.timing(op, { toValue: 1, duration: 600, delay: 200, useNativeDriver: true }).start(); }, []);
+  return (
+    <Animated.View style={{ opacity: op, alignItems: 'center', paddingTop: 64, paddingHorizontal: 40 }}>
+      <View style={{ width: 72, height: 72, borderRadius: 22, overflow: 'hidden', marginBottom: 20 }}>
+        <LinearGradient colors={['#4338ca', '#7c3aed']} style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+          <Ionicons name="document-text-outline" size={30} color="#fff" />
+        </LinearGradient>
+      </View>
+      <Text style={{ fontSize: 18, fontFamily: 'Inter_700Bold', color: theme.text, marginBottom: 8, textAlign: 'center' }}>{t('templates.empty.title')}</Text>
+      <Text style={{ fontSize: 13, color: theme.textMuted, textAlign: 'center', lineHeight: 20, marginBottom: 28 }}>
+        {t('templates.empty.description')}
+      </Text>
+    </Animated.View>
+  );
+}
+
+// ─── Screen ───────────────────────────────────────────────────────────────────
+
+export default function TemplatesScreen() {
+  const insets = useSafeAreaInsets();
+  const { colors: theme } = useTheme();
+  const { t } = useTranslation();
+  const { user } = useAuth();
+  const [loading, setLoading] = useState(true);
+  const [templates, setTemplates] = useState<any[]>([]);
+  const [refreshing, setRefreshing] = useState(false);
+  const [activeFilter, setActiveFilter] = useState<number>(ALL_FILTER);
+  const [viewItem, setViewItem] = useState<Template | null>(null);
+  const [editItem, setEditItem] = useState<Template | null>(null);
+  const accountId = getAccountId();
+
+  const headerOp = useRef(new Animated.Value(0)).current;
+  const headerTy = useRef(new Animated.Value(18)).current;
+
+  const load = useCallback(async () => {
+    if (!user) {
+    setLoading(false);
+    setTemplates([]);
+    return;
+  }
+    try {
+      const res = await getTemplates(accountId);
+      setTemplates(res?.templates ?? []);
+    } catch {
+      setTemplates([]);
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, [accountId, user]);
+
+  useFocusEffect(
+  useCallback(() => {
+    if (!user) {
+      setTemplates([]);
+      return;
+    }
+
+    load();
+     return () => {
+    };
+  }, [load, user])
+);
+
+  useEffect(() => {
+    load();
+    Animated.parallel([
+      Animated.timing(headerOp, { toValue: 1, duration: 700, useNativeDriver: true }),
+      Animated.spring(headerTy, { toValue: 0, tension: 60, friction: 9, useNativeDriver: true }),
+    ]).start();
+  }, [load]);
+
+  const onRefresh = useCallback(() => {
+    setRefreshing(true);
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setTimeout(() => setRefreshing(false), 800);
+  }, []);
+
+  const handleDelete = (item: any) => {
+    Alert.alert(
+      t('templates.delete.title'),
+      t('templates.delete.message', { name: item.template_name }),
+      [
+        { text: t('templates.actions.cancel'), style: 'cancel' },
+        {
+          text: t('templates.actions.delete'), style: 'destructive',
+          onPress: async () => {
+            try {
+              await deleteTemplate(item.template_id);
+              setTemplates((p) => p.filter((t) => t.template_id !== item.template_id));
+            } catch {
+              Alert.alert(t('templates.delete.errorTitle'), t('templates.delete.errorMessage'));
+            }
+          },
+        },
+      ]
+    );
+  };
+
+    const agentIds = useMemo(() => {
+      const ids = new Set<number>();
+
+      templates.forEach((t) =>
+        t.agents.forEach((id: number) => ids.add(id))
+      );
+
+      return Array.from(ids).sort((a, b) => a - b);
+    }, [templates]);
+
+
+  const templateCounts = useMemo(() => {
+    const map: Record<number, number> = {};
+    agentIds.forEach((id) => {
+      map[id] = templates.filter((t) => t.agents.includes(id)).length;
+    });
+    return map;
+  }, [templates, agentIds]);
+
+  const filtered = useMemo(() =>
+    activeFilter === ALL_FILTER ? templates : templates.filter((t) => t.agents.includes(activeFilter)),
+    [templates, activeFilter]
+  );
+
+  const grouped = useMemo(() => {
+    if (activeFilter !== ALL_FILTER) return null;
+    const map = new Map<number, Template[]>();
+    filtered.forEach((t) => {
+      const key = t.agents[0] ?? 0;
+      if (!map.has(key)) map.set(key, []);
+      map.get(key)!.push(t);
+    });
+    return Array.from(map.entries()).map(([agentId, items]) => ({ agentId, items }));
+  }, [filtered, activeFilter]);
+
+  type ListItem =
+    | { type: 'section'; agentId: number; count: number }
+    | { type: 'card';    template: Template; indexInGroup: number };
+
+  const listData = useMemo((): ListItem[] => {
+    if (grouped) {
+      const out: ListItem[] = [];
+      grouped.forEach(({ agentId, items }) => {
+        out.push({ type: 'section', agentId, count: items.length });
+        items.forEach((t, i) => out.push({ type: 'card', template: t, indexInGroup: i }));
+      });
+      return out;
+    }
+    return filtered.map((t, i) => ({ type: 'card', template: t, indexInGroup: i }));
+  }, [grouped, filtered]);
+
+  const topPad = Platform.OS === 'web' ? 67 : insets.top;
+  const botPad = Platform.OS === 'web' ? 34 : insets.bottom;
+
+  return (
+    <View style={{ flex: 1, backgroundColor: theme.bg }}>
+      {/* Atmospheric bloom — colour follows selected agent */}
+      <View
+        style={{ position: 'absolute', top: 0, left: 0, right: 0, height: 500, overflow: 'hidden' }}
+        pointerEvents="none"
+      >
+      </View>
+
+      <FlatList
+        data={listData}
+        keyExtractor={(item) =>
+          item.type === 'section' ? `sec-${item.agentId}` : `card-${item.template.template_id}`
+        }
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={{ paddingBottom: botPad + 110 }}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.primary} />}
+
+        ListHeaderComponent={
+          <Animated.View style={{ opacity: headerOp, transform: [{ translateY: headerTy }] }}>
+
+            <AppHeader
+            title={t('templates.header.title')}
+            subtitle={t('templates.header.subtitle')}
+            />
+            
+            {/* ── Agent pipeline filter line ── */}
+            <AgentPipelineLine
+              agentIds={agentIds}
+              selectedId={activeFilter}
+              templateCounts={templateCounts}
+              totalCount={templates.length}
+              onSelect={setActiveFilter}
+              theme={theme}
+            />
+
+            {/* Section divider when a specific agent is selected */}
+            {activeFilter !== ALL_FILTER && (
+              <View style={{ paddingHorizontal: 20, marginBottom: 12 }}>
+                <AgentSectionHeader agentId={activeFilter} count={filtered.length} theme={theme} />
+              </View>
+            )}
+
+          </Animated.View>
+        }
+
+        ListEmptyComponent={<EmptyState theme={theme} />}
+
+        renderItem={({ item }) => {
+          if (item.type === 'section') {
+            return (
+              <View style={{ paddingHorizontal: 20, marginBottom: 10 }}>
+                <AgentSectionHeader agentId={item.agentId} count={item.count} theme={theme} />
+              </View>
+            );
+          }
+          return (
+            <View style={{ paddingHorizontal: 20, marginBottom: 12 }}>
+              <TemplateCard
+                item={item.template}
+                index={item.indexInGroup}
+                onView={setViewItem}
+                onEdit={setEditItem}
+                onDelete={handleDelete}
+                onRun={() => router.push('/(tabs)/runs')}
+                theme={theme}
+              />
+            </View>
+          );
+        }}
+      />
+
+      <ViewSheet item={viewItem} onClose={() => setViewItem(null)} theme={theme} />
+      <EditSheet item={editItem} onClose={() => setEditItem(null)} onSaved={() => setEditItem(null)} theme={theme} />
+    </View>
+  );
+}
+
+// Pipeline line
+const pl = StyleSheet.create({
+  nodeCircle: { width: 38, height: 38, borderRadius: 19, alignItems: 'center', justifyContent: 'center', marginBottom: 6 },
+  nodeLabel:  { fontSize: 10, letterSpacing: 0.1, textAlign: 'center', marginBottom: 3, maxWidth: 60 },
+  countBadge: { borderRadius: 10, borderWidth: 1, paddingHorizontal: 7, paddingVertical: 2 },
+  countText:  { fontSize: 10, fontFamily: 'Inter_600SemiBold' },
+  line:       { width: SEGMENT_W, height: 3, borderRadius: 1, overflow: 'visible', position: 'relative', marginHorizontal: 0 },
+  lineDot:    { width: 5, height: 5, borderRadius: 2.5, position: 'absolute', top: -1.5, left: SEGMENT_W / 2 - 2.5 },
+});
+
+// Agent section header
+const sh = StyleSheet.create({
+  wrap:      { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  line:      { flex: 1, height: 1, borderRadius: 1 },
+  pill:      { flexDirection: 'row', alignItems: 'center', gap: 6, borderRadius: 20, paddingHorizontal: 14, paddingVertical: 7 },
+  pillText:  { fontSize: 11, fontFamily: 'Inter_700Bold', color: '#fff', letterSpacing: 0.2 },
+  countBadge:{ backgroundColor: 'rgba(255,255,255,0.25)', borderRadius: 10, paddingHorizontal: 6, paddingVertical: 1 },
+  countText: { fontSize: 10, color: '#fff', fontFamily: 'Inter_700Bold' },
+});
+
+// Template card
+const card = StyleSheet.create({
+  wrap:         { flexDirection: 'row', borderRadius: 20, borderWidth: 1, overflow: 'hidden' },
+  strip:        { width: 3 },
+  body:         { flex: 1, padding: 16, gap: 10 },
+  topRow:       { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  avatar: {
+      width: 46,
+      height: 46,
+      borderRadius: 14,
+      alignItems: 'center',
+      justifyContent: 'center',
+  },
+
+  avatarLetter: {
+      color: '#fff',
+      fontSize: 16,
+      fontFamily: 'Inter_700Bold',
+      letterSpacing: 0.6,
+  },
+  name:         { fontSize: 15, fontFamily: 'Inter_700Bold', marginBottom: 4 },
+  metaRow:      { flexDirection: 'row', alignItems: 'center', gap: 4 },
+  metaText:     { fontSize: 10, fontFamily: 'Inter_400Regular' },
+  dot:          { fontSize: 10 },
+  statusBadge:  { flexDirection: 'row', alignItems: 'center', gap: 5, borderRadius: 10, paddingHorizontal: 8, paddingVertical: 5, borderWidth: 1 },
+  statusText:   { fontSize: 10, fontFamily: 'Inter_600SemiBold' },
+  promptBox:    { flexDirection: 'row', alignItems: 'center', gap: 7, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 9, borderWidth: 1 },
+  promptText:   { fontSize: 12, fontFamily: 'Inter_400Regular', flex: 1 },
+  chipRow:      { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  chip:         { flexDirection: 'row', alignItems: 'center', gap: 5, borderRadius: 8, paddingHorizontal: 9, paddingVertical: 5, borderWidth: 1 },
+  chipText:     { fontSize: 10, fontFamily: 'Inter_600SemiBold' },
+  actions:      { flexDirection: 'row', alignItems: 'center', borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 12 },
+  actionBtn:    { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 4, paddingVertical: 2 },
+  actionLabel:  { fontSize: 9, fontFamily: 'Inter_700Bold' },
+  actionSep:    { width: StyleSheet.hairlineWidth, height: 22 },
+  actionBtnRun: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  runGrad:      { flexDirection: 'row', alignItems: 'center', gap: 5, borderRadius: 8, paddingHorizontal: 14, paddingVertical: 6 },
+  runLabel:     { color: '#fff', fontFamily: 'Inter_700Bold', fontSize: 10 },
+});
+
+// Bottom sheet
+const bs = StyleSheet.create({
+  overlay:      { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'flex-end' },
+  sheet:        { borderTopLeftRadius: 28, borderTopRightRadius: 28, borderWidth: 1, borderBottomWidth: 0, maxHeight: '88%' },
+  handle:       { width: 36, height: 4, borderRadius: 2, alignSelf: 'center', marginTop: 12, marginBottom: 6 },
+  sheetHead:    { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 20, paddingVertical: 14 },
+  sheetHeadIcon:{ width: 38, height: 38, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
+  sheetHeadSub: { fontSize: 10, fontFamily: 'Inter_500Medium', letterSpacing: 0.3 },
+  sheetHeadTitle:{ fontSize: 16, fontFamily: 'Inter_700Bold' },
+  closeBtn:     { width: 32, height: 32, borderRadius: 16, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  sep:          { height: StyleSheet.hairlineWidth, marginHorizontal: 20 },
+  agentPill:    { flexDirection: 'row', alignItems: 'center', gap: 6, borderRadius: 20, paddingHorizontal: 12, paddingVertical: 7 },
+  agentPillText:{ fontSize: 12, fontFamily: 'Inter_600SemiBold', color: '#fff' },
+  infoRow:      { flexDirection: 'row', alignItems: 'flex-start', gap: 12, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth },
+  infoIcon:     { width: 28, height: 28, borderRadius: 8, alignItems: 'center', justifyContent: 'center', marginTop: 1 },
+  infoLabel:    { width: 80, fontSize: 12, fontFamily: 'Inter_400Regular', paddingTop: 3 },
+  infoValue:    { flex: 1, fontSize: 13, fontFamily: 'Inter_600SemiBold', paddingTop: 3 },
+  box:          { borderRadius: 14, padding: 14, marginTop: 14, marginBottom: 2, borderWidth: 1, borderLeftWidth: 2 },
+  boxHead:      { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 8 },
+  boxTitle:     { fontSize: 10, fontFamily: 'Inter_700Bold', letterSpacing: 1, textTransform: 'uppercase' },
+  boxText:      { fontSize: 13, lineHeight: 20, fontFamily: 'Inter_400Regular' },
+  inputLabel:   { fontSize: 11, fontFamily: 'Inter_600SemiBold', marginBottom: 7, marginTop: 16, letterSpacing: 0.5, textTransform: 'uppercase' },
+  input:        { borderRadius: 14, borderWidth: 1, paddingHorizontal: 14, paddingVertical: 13, fontSize: 14, fontFamily: 'Inter_400Regular' },
+  saveBtn:      { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 9, borderRadius: 16, paddingVertical: 16 },
+  saveBtnText:  { color: '#fff', fontFamily: 'Inter_700Bold', fontSize: 15 },
+});
+
+
+
+UseAuth:
+import * as SecureStore from 'expo-secure-store';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { useColorScheme, ViewStyle } from 'react-native';
+
+type ThemeMode = 'light' | 'dark' | 'system';
+
+interface ThemeColors {
+  bg: string;
+  bgAlt: string;
+  card: string;
+  cardBorder: string;
+  text: string;
+  textSecondary: string;
+  textTertiary: string;
+  inputBg: string;
+  inputBorder: string;
+  surface: string;
+  surfaceBorder: string;
+  isDark: boolean;
+  violet: string;
+  surfaceHi: string;
+  border: string;
+  borderHi: string;
+  textSub: string;
+  textMuted: string;
+  primary: string;
+  secondary: string;
+  accent: string;
+  cyan: string;
+  green: string;
+  red: string;
+  amber: string;
+  headerGrad: string[];
+  sheetBg: string;
+  shadow: ViewStyle;
+}
+
+const brandColors = ['#9333ea', '#7e22ce', '#4338ca'];
+
+const dark: ThemeColors = {
+  // Backgrounds
+  bg: '#111226',
+  bgAlt: '#17182F',
+
+  // Surfaces
+  surface: 'rgba(147,51,234,0.07)',
+  surfaceHi: 'rgba(147,51,234,0.12)',
+  surfaceBorder: 'rgba(147,51,234,0.12)',
+
+  // Card aliases (same visual language as surface, for consumers using the new key names)
+  card: 'rgba(147,51,234,0.07)',
+  cardBorder: 'rgba(147,51,234,0.12)',
+
+  // Borders
+  border: 'rgba(147,51,234,0.12)',
+  borderHi: 'rgba(126,34,206,0.28)',
+
+  // Typography
+  text: '#F8FAFC',
+  textSub: 'rgba(248,250,252,0.72)',
+  textMuted: 'rgba(248,250,252,0.45)',
+  textSecondary: 'rgba(248,250,252,0.72)', // alias of textSub
+  textTertiary: 'rgba(248,250,252,0.45)',  // alias of textMuted
+
+  // Brand
+  primary: brandColors[0],
+  secondary: brandColors[1],
+  accent: brandColors[2],
+  violet: '#7C3AED',
+
+  // Semantic
+  cyan: '#67E8F9',
+  green: '#4ADE80',
+  amber: '#FBBF24',
+  red: '#FB7185',
+
+  // Header glow
+  headerGrad: [
+    'rgba(147,51,234,0.32)',
+    'rgba(126,34,206,0.18)',
+    'rgba(67,56,202,0.06)',
+  ],
+
+  // Sheets & Inputs
+  sheetBg: '#17182F',
+  inputBg: 'rgba(147,51,234,0.10)',
+  inputBorder: 'rgba(147,51,234,0.12)',
+
+  isDark: true,
+
+  // Shadow
+  shadow: {
+    shadowColor: brandColors[0],
+    shadowOpacity: 0.22,
+    shadowRadius: 22,
+    shadowOffset: { width: 0, height: 6 },
+  },
+};
+
+const light: ThemeColors = {
+  // Backgrounds
+  bg: '#F6F2FF',
+  bgAlt: '#FFFFFF',
+  violet: '#7C3AED',
+
+  // Surfaces
+  surface: '#FFFFFF',
+  surfaceHi: '#ECE3FF',
+  surfaceBorder: 'rgba(147,51,234,0.10)',
+
+  // Card aliases
+  card: '#FFFFFF',
+  cardBorder: 'rgba(147,51,234,0.10)',
+
+  // Borders
+  border: 'rgba(147,51,234,0.10)',
+  borderHi: 'rgba(126,34,206,0.22)',
+
+  // Typography
+  text: '#17132B',
+  textSub: 'rgba(23,19,43,0.70)',
+  textMuted: 'rgba(23,19,43,0.45)',
+  textSecondary: 'rgba(23,19,43,0.70)', // alias of textSub
+  textTertiary: 'rgba(23,19,43,0.45)',  // alias of textMuted
+
+  // Brand
+  primary: brandColors[0],
+  secondary: brandColors[1],
+  accent: brandColors[2],
+
+  // Semantic
+  cyan: '#0891B2',
+  green: '#16A34A',
+  amber: '#D97706',
+  red: '#DC2626',
+
+  // Header glow
+  headerGrad: [
+    'rgba(147,51,234,0.16)',
+    'rgba(126,34,206,0.08)',
+    'rgba(67,56,202,0.03)',
+  ],
+
+  sheetBg: '#FFFFFF',
+  inputBg: '#F6F2FF',
+  inputBorder: 'rgba(147,51,234,0.10)',
+
+  isDark: false,
+
+  shadow: {
+    shadowColor: brandColors[0],
+    shadowOpacity: 0.16,
+    shadowRadius: 18,
+    shadowOffset: { width: 0, height: 8 },
+  },
+};
+
+interface ThemeContextType {
+  mode: ThemeMode;
+  colors: ThemeColors;
+  setMode: (mode: ThemeMode) => void;
+}
+
+const ThemeContext = createContext<ThemeContextType>({
+  mode: 'system',
+  colors: light,
+  setMode: () => {},
+});
+
+const THEME_KEY = 'app_theme_mode';
+
+export function ThemeProvider({ children }: { children: React.ReactNode }) {
+  const systemScheme = useColorScheme();
+  const [mode, setModeState] = useState<ThemeMode>('system');
+
+  useEffect(() => {
+    SecureStore.getItemAsync(THEME_KEY).then((stored) => {
+      if (stored === 'light' || stored === 'dark' || stored === 'system') {
+        setModeState(stored);
+      }
+    }).catch(() => {});
+  }, []);
+
+  const setMode = useCallback((newMode: ThemeMode) => {
+    setModeState(newMode);
+    SecureStore.setItemAsync(THEME_KEY, newMode).catch(() => {});
+  }, []);
+
+  const resolvedDark = mode === 'system' ? systemScheme === 'dark' : mode === 'dark';
+  const colors = resolvedDark ? light : light;
+
+  return (
+    <ThemeContext.Provider value={{ mode, colors, setMode }}>
+      {children}
+    </ThemeContext.Provider>
+  );
+}
+
+export function useTheme() {
+  return useContext(ThemeContext);
+}
+
+export { dark, light };
+export type { ThemeColors, ThemeMode };
+
